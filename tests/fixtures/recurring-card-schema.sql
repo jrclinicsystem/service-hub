@@ -1709,3 +1709,150 @@ begin
 end;
 $function$
 ;
+
+-- Reproduce the legacy guards omitted by the earlier isolated fixture.
+ALTER TABLE public.appointments ADD COLUMN user_id uuid, ADD COLUMN patient_phone text,
+  ADD COLUMN scheduled_date date DEFAULT current_date, ADD COLUMN scheduled_time time DEFAULT '12:00',
+  ADD COLUMN updated_at timestamptz, ADD COLUMN payment_choice text, ADD COLUMN deposit_percent numeric,
+  ADD COLUMN deposit_amount numeric, ADD COLUMN balance_amount numeric, ADD COLUMN user_hidden_at timestamptz;
+CREATE TABLE public.appointment_professional_responses(appointment_id uuid,professional_id uuid,response text);
+CREATE TABLE public.payments(appointment_id uuid,status text);
+CREATE FUNCTION auth.jwt() RETURNS jsonb LANGUAGE sql STABLE AS $$
+  SELECT jsonb_build_object('role',current_setting('role',true))
+$$;
+CREATE FUNCTION public.is_current_user_admin() RETURNS boolean LANGUAGE sql STABLE SECURITY DEFINER SET search_path='' AS $$
+  SELECT public.finance_has_role(ARRAY['admin'])
+$$;
+CREATE FUNCTION private.staff_can_manage_professional(uuid) RETURNS boolean LANGUAGE sql STABLE SECURITY DEFINER SET search_path='' AS $$
+  SELECT EXISTS(SELECT 1 FROM public.financial_access fa WHERE fa.user_id=auth.uid() AND fa.is_active AND fa.role='professional' AND fa.professional_id=$1)
+$$;
+GRANT USAGE ON SCHEMA private TO authenticated,anon,service_role;
+-- Intentionally grant direct updates only in the fixture to test the trigger.
+GRANT SELECT,UPDATE ON public.appointments TO authenticated;
+CREATE OR REPLACE FUNCTION public.link_appointment_client_by_contact()
+ RETURNS trigger
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'public', 'pg_temp'
+AS $function$
+declare
+  v_id uuid;
+  v_count integer;
+  v_phone text;
+begin
+  if new.client_id is not null then return new; end if;
+  v_phone := regexp_replace(coalesce(new.patient_phone,''),'\\D','','g');
+  if v_phone <> '' then
+    select min(c.id), count(*) into v_id, v_count
+    from public.clients c
+    where c.is_active=true and regexp_replace(coalesce(c.whatsapp,''),'\\D','','g')=v_phone;
+    if v_count=1 then new.client_id:=v_id; return new; end if;
+  end if;
+  if nullif(trim(coalesce(new.patient_name,'')),'') is not null then
+    select min(c.id), count(*) into v_id, v_count
+    from public.clients c
+    where c.is_active=true and lower(trim(c.name))=lower(trim(new.patient_name));
+    if v_count=1 then new.client_id:=v_id; end if;
+  end if;
+  return new;
+end;
+$function$;
+CREATE OR REPLACE FUNCTION public.guard_appointment_user_update()
+ RETURNS trigger
+ LANGUAGE plpgsql
+ SET search_path TO 'public', 'pg_temp'
+AS $function$
+declare
+  jwt_role text := coalesce((select auth.jwt()) ->> 'role', '');
+  is_admin boolean := false;
+  is_linked_professional boolean := false;
+  response_matches boolean := false;
+  failed_unpaid boolean := false;
+  local_now timestamp := now() at time zone 'America/Fortaleza';
+begin
+  if jwt_role = 'service_role' then
+    return new;
+  end if;
+
+  is_admin := public.is_current_user_admin();
+  if is_admin then
+    return new;
+  end if;
+
+  is_linked_professional := old.professional_id is not null
+    and private.staff_can_manage_professional(old.professional_id);
+
+  if is_linked_professional
+     and old.status = 'pendente'
+     and new.status in ('confirmado', 'cancelado') then
+    select exists (
+      select 1
+      from public.appointment_professional_responses apr
+      where apr.appointment_id = old.id
+        and apr.professional_id = old.professional_id
+        and apr.response = case when new.status = 'confirmado' then 'confirmado' else 'recusado' end
+    ) into response_matches;
+
+    if response_matches
+       and (to_jsonb(new) - array['status','updated_at','status_updated_at']::text[])
+           is not distinct from
+           (to_jsonb(old) - array['status','updated_at','status_updated_at']::text[]) then
+      return new;
+    end if;
+  end if;
+
+  if is_linked_professional
+     and old.status = 'confirmado'
+     and new.status = 'atendido'
+     and (old.scheduled_date + old.scheduled_time::time) <= local_now then
+    if (to_jsonb(new) - array['status','updated_at','status_updated_at','attended_at']::text[])
+       is not distinct from
+       (to_jsonb(old) - array['status','updated_at','status_updated_at','attended_at']::text[]) then
+      return new;
+    end if;
+  end if;
+
+  if is_linked_professional
+     and old.payment_choice = 'onsite'
+     and new.payment_choice = 'onsite'
+     and new.service_price_snapshot is not null
+     and new.service_price_snapshot >= 0
+     and coalesce(new.deposit_percent, 0) = 0
+     and coalesce(new.deposit_amount, 0) = 0
+     and new.balance_amount is not distinct from new.service_price_snapshot then
+    if (to_jsonb(new) - array['service_price_snapshot','balance_amount','deposit_percent','deposit_amount','updated_at']::text[])
+       is not distinct from
+       (to_jsonb(old) - array['service_price_snapshot','balance_amount','deposit_percent','deposit_amount','updated_at']::text[]) then
+      return new;
+    end if;
+  end if;
+
+  if (select auth.uid()) is null or old.user_id is distinct from (select auth.uid()) then
+    raise exception 'Você não pode alterar este agendamento.';
+  end if;
+
+  failed_unpaid := old.status = 'aguardando_pagamento'
+    and exists (
+      select 1 from public.payments p
+      where p.appointment_id = old.id and p.status = 'failed'
+    )
+    and not exists (
+      select 1 from public.payments p
+      where p.appointment_id = old.id and p.status = 'approved'
+    );
+
+  if old.status <> 'cancelado'
+     and old.scheduled_date >= current_date
+     and not failed_unpaid then
+    raise exception 'Somente agendamentos cancelados, não pagos ou já realizados podem ser removidos do histórico.';
+  end if;
+
+  if (to_jsonb(new) - 'user_hidden_at') is distinct from (to_jsonb(old) - 'user_hidden_at') then
+    raise exception 'Somente a visibilidade do histórico pode ser alterada pelo paciente.';
+  end if;
+
+  return new;
+end;
+$function$;
+CREATE TRIGGER appointments_link_client_by_contact BEFORE INSERT OR UPDATE OF patient_name,patient_phone,client_id ON public.appointments FOR EACH ROW EXECUTE FUNCTION public.link_appointment_client_by_contact();
+CREATE TRIGGER guard_appointment_user_update BEFORE UPDATE ON public.appointments FOR EACH ROW EXECUTE FUNCTION public.guard_appointment_user_update();

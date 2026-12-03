@@ -706,4 +706,365 @@ REVOKE ALL ON FUNCTION public.finance_validate_fee_percent(),public.finance_capt
   public.finance_capture_part_fee_snapshot(),public.finance_guard_recurring_row(),
   public.finance_guard_recurring_payment() FROM PUBLIC,anon,authenticated;
 
+
+-- Legacy blockers found in isolated homologation.
+CREATE OR REPLACE FUNCTION public.link_appointment_client_by_contact()
+RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path TO 'public', 'pg_temp'
+AS $function$
+DECLARE v_id uuid; v_count integer; v_phone text;
+BEGIN
+  IF new.client_id IS NOT NULL THEN RETURN new; END IF;
+  v_phone := regexp_replace(coalesce(new.patient_phone,''),'[^0-9]','','g');
+  IF v_phone <> '' THEN
+    SELECT (array_agg(m.id))[1], count(*) INTO v_id, v_count
+      FROM (SELECT c.id FROM public.clients c WHERE c.is_active AND c.deleted_at IS NULL
+            AND regexp_replace(coalesce(c.whatsapp,''),'[^0-9]','','g')=v_phone LIMIT 2) m;
+    IF v_count=1 THEN new.client_id:=v_id; RETURN new; END IF;
+  END IF;
+  IF nullif(trim(coalesce(new.patient_name,'')),'') IS NOT NULL THEN
+    SELECT (array_agg(m.id))[1], count(*) INTO v_id, v_count
+      FROM (SELECT c.id FROM public.clients c WHERE c.is_active AND c.deleted_at IS NULL
+            AND lower(trim(c.name))=lower(trim(new.patient_name)) LIMIT 2) m;
+    IF v_count=1 THEN new.client_id:=v_id; END IF;
+  END IF;
+  RETURN new;
+END;
+$function$;
+-- Private, transaction-scoped authorization. No caller-controlled GUC.
+CREATE TABLE private.finance_appointment_completion_context (
+  transaction_id bigint NOT NULL, appointment_id uuid NOT NULL, actor_id uuid NOT NULL,
+  PRIMARY KEY (transaction_id, appointment_id, actor_id)
+);
+ALTER TABLE private.finance_appointment_completion_context ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON private.finance_appointment_completion_context FROM PUBLIC, anon, authenticated, service_role;
+CREATE OR REPLACE FUNCTION public.guard_appointment_user_update()
+ RETURNS trigger
+ LANGUAGE plpgsql
+ SET search_path TO 'public', 'pg_temp'
+AS $function$
+declare
+  jwt_role text := coalesce((select auth.jwt()) ->> 'role', '');
+  is_admin boolean := false;
+  is_linked_professional boolean := false;
+  response_matches boolean := false;
+  failed_unpaid boolean := false;
+  local_now timestamp := now() at time zone 'America/Fortaleza';
+begin
+  if jwt_role = 'service_role' then
+    return new;
+  end if;
+
+  is_admin := public.is_current_user_admin();
+  if is_admin then
+    return new;
+  end if;
+
+  -- Only the owner executing a scoped completion RPC may enter this branch.
+  IF current_user = 'postgres' AND auth.uid() IS NOT NULL
+     AND public.finance_has_role(ARRAY['finance','reception'])
+     AND old.status IN ('confirmado','atendido') AND new.status IN ('confirmado','atendido')
+     AND NOT (old.status='atendido' AND new.status<>'atendido')
+     AND (to_jsonb(new) - ARRAY['custom_price','professional_name_snapshot',
+       'payment_received','payment_method_code','installments','discount_type',
+       'discount_value','receivable_due_date','manual_commission_amount',
+       'manual_commission_reason','status','attended_at','status_updated_at','updated_at']::text[])
+       IS NOT DISTINCT FROM
+       (to_jsonb(old) - ARRAY['custom_price','professional_name_snapshot',
+       'payment_received','payment_method_code','installments','discount_type',
+       'discount_value','receivable_due_date','manual_commission_amount',
+       'manual_commission_reason','status','attended_at','status_updated_at','updated_at']::text[])
+  THEN
+    IF EXISTS (SELECT 1 FROM private.finance_appointment_completion_context ctx
+      WHERE ctx.transaction_id=txid_current() AND ctx.appointment_id=old.id AND ctx.actor_id=auth.uid())
+    THEN RETURN new; END IF;
+  END IF;
+
+  is_linked_professional := old.professional_id is not null
+    and private.staff_can_manage_professional(old.professional_id);
+
+  if is_linked_professional
+     and old.status = 'pendente'
+     and new.status in ('confirmado', 'cancelado') then
+    select exists (
+      select 1
+      from public.appointment_professional_responses apr
+      where apr.appointment_id = old.id
+        and apr.professional_id = old.professional_id
+        and apr.response = case when new.status = 'confirmado' then 'confirmado' else 'recusado' end
+    ) into response_matches;
+
+    if response_matches
+       and (to_jsonb(new) - array['status','updated_at','status_updated_at']::text[])
+           is not distinct from
+           (to_jsonb(old) - array['status','updated_at','status_updated_at']::text[]) then
+      return new;
+    end if;
+  end if;
+
+  if is_linked_professional
+     and old.status = 'confirmado'
+     and new.status = 'atendido'
+     and (old.scheduled_date + old.scheduled_time::time) <= local_now then
+    if (to_jsonb(new) - array['status','updated_at','status_updated_at','attended_at']::text[])
+       is not distinct from
+       (to_jsonb(old) - array['status','updated_at','status_updated_at','attended_at']::text[]) then
+      return new;
+    end if;
+  end if;
+
+  if is_linked_professional
+     and old.payment_choice = 'onsite'
+     and new.payment_choice = 'onsite'
+     and new.service_price_snapshot is not null
+     and new.service_price_snapshot >= 0
+     and coalesce(new.deposit_percent, 0) = 0
+     and coalesce(new.deposit_amount, 0) = 0
+     and new.balance_amount is not distinct from new.service_price_snapshot then
+    if (to_jsonb(new) - array['service_price_snapshot','balance_amount','deposit_percent','deposit_amount','updated_at']::text[])
+       is not distinct from
+       (to_jsonb(old) - array['service_price_snapshot','balance_amount','deposit_percent','deposit_amount','updated_at']::text[]) then
+      return new;
+    end if;
+  end if;
+
+  if (select auth.uid()) is null or old.user_id is distinct from (select auth.uid()) then
+    raise exception 'Você não pode alterar este agendamento.';
+  end if;
+
+  failed_unpaid := old.status = 'aguardando_pagamento'
+    and exists (
+      select 1 from public.payments p
+      where p.appointment_id = old.id and p.status = 'failed'
+    )
+    and not exists (
+      select 1 from public.payments p
+      where p.appointment_id = old.id and p.status = 'approved'
+    );
+
+  if old.status <> 'cancelado'
+     and old.scheduled_date >= current_date
+     and not failed_unpaid then
+    raise exception 'Somente agendamentos cancelados, não pagos ou já realizados podem ser removidos do histórico.';
+  end if;
+
+  if (to_jsonb(new) - 'user_hidden_at') is distinct from (to_jsonb(old) - 'user_hidden_at') then
+    raise exception 'Somente a visibilidade do histórico pode ser alterada pelo paciente.';
+  end if;
+
+  return new;
+end;
+$function$;
+CREATE OR REPLACE FUNCTION public.complete_appointment_financially(_appointment_id uuid, _original_amount numeric DEFAULT NULL::numeric, _payment_received boolean DEFAULT true, _payment_method_code text DEFAULT NULL::text, _installments integer DEFAULT 1, _discount_type text DEFAULT NULL::text, _discount_value numeric DEFAULT 0, _receivable_due_date date DEFAULT NULL::date, _manual_commission_amount numeric DEFAULT NULL::numeric, _manual_commission_reason text DEFAULT NULL::text)
+ RETURNS appointments
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO ''
+AS $function$
+declare
+  a public.appointments%rowtype;
+  service_name text;
+  service_price numeric;
+  professional_name text;
+  amount numeric;
+  entry public.financial_entries%rowtype;
+  happened_at timestamptz := now();
+  _is_package boolean := false;
+  _has_pending_sessions boolean := false;
+  _effective_received boolean;
+begin
+  if not public.finance_has_role(array['admin','finance','reception']) then
+    raise exception 'Acesso insuficiente para finalizar atendimento.';
+  end if;
+
+  select * into a from public.appointments where id = _appointment_id for update;
+  if not found then raise exception 'Atendimento não encontrado.'; end if;
+
+  _is_package := public.appointment_has_package_sessions(_appointment_id);
+  if _is_package then
+    select exists(
+      select 1
+      from public.appointment_sessions ps
+      where ps.appointment_id = _appointment_id
+        and ps.status = 'pending'
+    ) into _has_pending_sessions;
+  end if;
+
+  if a.status not in ('confirmado','atendido') then
+    raise exception 'Somente atendimentos confirmados podem ser finalizados.';
+  end if;
+  if a.status = 'atendido' and not _is_package then
+    raise exception 'Este atendimento já está finalizado.';
+  end if;
+  if _is_package and _has_pending_sessions then
+    raise exception 'Conclua todas as sessões do pacote antes de registrar o financeiro.';
+  end if;
+  if a.professional_id is null then raise exception 'Defina o profissional antes de finalizar.'; end if;
+
+  select s.name, s.price into service_name, service_price
+  from public.services s where s.id = a.service_id;
+  if not found then raise exception 'Serviço do atendimento não foi encontrado.'; end if;
+
+  select p.name into professional_name
+  from public.professionals p
+  where p.id = a.professional_id and p.deleted_at is null;
+  if professional_name is null then raise exception 'Profissional do atendimento não foi encontrado ou está inativo.'; end if;
+
+  amount := coalesce(_original_amount, a.custom_price, a.service_price_snapshot, service_price, 0);
+  if amount < 0 then raise exception 'Valor do procedimento inválido.'; end if;
+  if coalesce(_installments,1) < 1 then raise exception 'Quantidade de parcelas inválida.'; end if;
+
+  _effective_received := case when round(amount,2) = 0 then true else coalesce(_payment_received,true) end;
+
+  if _effective_received and amount > 0 and nullif(trim(_payment_method_code),'') is null then
+    raise exception 'Informe a forma de pagamento.';
+  end if;
+  if not _effective_received and amount > 0 and _receivable_due_date is null then
+    raise exception 'Informe o vencimento do valor a receber.';
+  end if;
+  if round(amount,2) = 0 and coalesce(_manual_commission_amount,0) <> 0 then
+    raise exception 'Atendimento de R$ 0,00 não pode gerar comissão manual.';
+  end if;
+  if _manual_commission_amount is not null and nullif(trim(_manual_commission_reason),'') is null then
+    raise exception 'Informe o motivo do ajuste manual da comissão.';
+  end if;
+
+  INSERT INTO private.finance_appointment_completion_context(transaction_id,appointment_id,actor_id)
+  VALUES (txid_current(),_appointment_id,auth.uid());
+
+  update public.appointments
+     set custom_price = round(amount,2),
+         professional_name_snapshot = professional_name,
+         payment_received = _effective_received,
+         payment_method_code = case when _effective_received and amount > 0 then _payment_method_code else null end,
+         installments = coalesce(_installments,1),
+         discount_type = case when amount = 0 then null else nullif(trim(_discount_type),'') end,
+         discount_value = case when amount = 0 then 0 else coalesce(_discount_value,0) end,
+         receivable_due_date = case when _effective_received or amount = 0 then null else _receivable_due_date end,
+         manual_commission_amount = case when amount = 0 then null else _manual_commission_amount end,
+         manual_commission_reason = case when amount = 0 or _manual_commission_amount is null then null else nullif(trim(_manual_commission_reason),'') end,
+         status = 'atendido',
+         attended_at = coalesce(attended_at,happened_at),
+         status_updated_at = happened_at
+   where id = _appointment_id
+   returning * into a;
+  DELETE FROM private.finance_appointment_completion_context ctx
+  WHERE ctx.transaction_id=txid_current() AND ctx.appointment_id=_appointment_id AND ctx.actor_id=auth.uid();
+
+
+  if round(amount,2) = 0 then
+    return a;
+  end if;
+
+  select * into entry
+  from public.register_attended_financial_entry(
+    a.id,a.client_id,a.professional_id,a.service_id,a.patient_name,
+    professional_name,service_name,amount,
+    case when _effective_received and amount > 0 then _payment_method_code else null end,
+    coalesce(_installments,1),nullif(trim(_discount_type),''),coalesce(_discount_value,0),
+    a.cost_center_code,_manual_commission_amount,_manual_commission_reason,happened_at,_effective_received
+  );
+
+  if _effective_received and entry.status = 'pending' and entry.received_at is not null then
+    update public.financial_entries
+       set status = 'received', occurred_at = happened_at, updated_at = now()
+     where id = entry.id
+     returning * into entry;
+  end if;
+
+  if not _effective_received and entry.charged_amount > 0 then
+    insert into public.accounts_receivable(
+      appointment_id,client_id,service_id,client_name_snapshot,service_name_snapshot,
+      original_amount,amount_received,due_date,status,payment_method_id,installments,created_by,notes
+    ) values (
+      a.id,a.client_id,a.service_id,a.patient_name,service_name,
+      entry.charged_amount,0,_receivable_due_date,'pending',null,
+      coalesce(_installments,1),auth.uid(),
+      'Gerado automaticamente ao concluir atendimento sem recebimento.'
+    )
+    on conflict(appointment_id) where appointment_id is not null and status <> 'cancelled' do nothing;
+  end if;
+
+  return a;
+end;
+$function$;
+CREATE OR REPLACE FUNCTION public.complete_appointment_financially_mixed(_appointment_id uuid, _payments jsonb, _original_amount numeric DEFAULT NULL::numeric, _discount_type text DEFAULT NULL::text, _discount_value numeric DEFAULT 0, _manual_commission_amount numeric DEFAULT NULL::numeric, _manual_commission_reason text DEFAULT NULL::text)
+ RETURNS appointments
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO ''
+AS $function$
+declare
+  a public.appointments%rowtype;
+  v_service_name text; v_service_price numeric; v_professional_name text;
+  v_amount numeric; v_discount numeric := 0; v_charged numeric; v_total_payments numeric;
+  v_total_fee numeric := 0; v_net numeric; v_entry public.financial_entries%rowtype;
+  v_payment jsonb; v_method_id uuid; v_payment_amount numeric; v_fee numeric; v_installments integer;
+  v_session_id uuid; v_mixed_method_id uuid; v_center_id uuid; v_commission record;
+  v_commission_value numeric := 0; v_commission_kind text; v_commission_base text;
+  v_commission_percentage numeric; v_commission_fixed numeric; v_manual_override boolean := false;
+  v_now timestamptz := now(); v_payment_index integer := 0;
+begin
+  if not public.finance_has_role(array['admin','finance','reception']) then raise exception 'Acesso insuficiente para finalizar atendimento.'; end if;
+  if jsonb_typeof(_payments) <> 'array' or jsonb_array_length(_payments) < 2 then raise exception 'Informe pelo menos duas formas de pagamento.'; end if;
+  select * into a from public.appointments ap where ap.id=_appointment_id for update;
+  if not found then raise exception 'Atendimento não encontrado.'; end if;
+  if a.status <> 'confirmado' then raise exception 'Somente atendimentos confirmados podem ser finalizados.'; end if;
+  if a.professional_id is null then raise exception 'Defina o profissional antes de finalizar.'; end if;
+  select s.name,s.price into v_service_name,v_service_price from public.services s where s.id=a.service_id;
+  if not found then raise exception 'Serviço do atendimento não foi encontrado.'; end if;
+  select p.name into v_professional_name from public.professionals p where p.id=a.professional_id and p.deleted_at is null;
+  if v_professional_name is null then raise exception 'Profissional não encontrado ou inativo.'; end if;
+  v_amount:=coalesce(_original_amount,a.custom_price,a.service_price_snapshot,v_service_price,0);
+  if v_amount<0 then raise exception 'Valor original inválido.'; end if;
+  if _discount_type is null or nullif(trim(_discount_type),'') is null then v_discount:=0;
+  elsif _discount_type='percent' then if coalesce(_discount_value,0)<0 or _discount_value>100 then raise exception 'Percentual de desconto inválido.'; end if; v_discount:=round(v_amount*coalesce(_discount_value,0)/100.0,2);
+  elsif _discount_type='amount' then v_discount:=round(coalesce(_discount_value,0),2);
+  else raise exception 'Tipo de desconto inválido.'; end if;
+  if v_discount<0 or v_discount>v_amount then raise exception 'Desconto inválido.'; end if;
+  v_charged:=round(v_amount-v_discount,2);
+  select coalesce(sum((x->>'amount')::numeric),0) into v_total_payments from jsonb_array_elements(_payments) x;
+  if abs(round(v_total_payments,2)-v_charged)>0.009 then raise exception 'A soma dos pagamentos (%) precisa ser igual ao valor final (%).',round(v_total_payments,2),v_charged; end if;
+  select cs.id into v_session_id from public.cash_sessions cs where cs.business_date=(v_now at time zone 'America/Fortaleza')::date and cs.status='open' order by cs.opened_at desc limit 1;
+  if v_session_id is null then raise exception 'Abra o caixa do dia antes de finalizar um atendimento recebido.'; end if;
+  for v_payment in select * from jsonb_array_elements(_payments) loop
+    v_payment_amount:=round((v_payment->>'amount')::numeric,2); v_installments:=coalesce(nullif(v_payment->>'installments','')::integer,1);
+    if v_payment_amount<=0 then raise exception 'Todos os pagamentos precisam ter valor maior que zero.'; end if;
+    if v_installments<1 or v_installments>12 then raise exception 'Parcelas inválidas.'; end if;
+    select pm.id into v_method_id from public.payment_methods pm where pm.code=(v_payment->>'method_code') and pm.is_active=true limit 1;
+    if v_method_id is null then raise exception 'Forma de pagamento inválida: %',coalesce(v_payment->>'method_code',''); end if;
+    v_fee:=coalesce(public.calculate_payment_fee(v_method_id,v_payment_amount,v_installments,(v_now at time zone 'America/Fortaleza')::date),0);
+    if v_fee>v_payment_amount then raise exception 'Taxa maior que uma das parcelas recebidas.'; end if;
+    v_total_fee:=v_total_fee+v_fee;
+  end loop;
+  v_total_fee:=round(v_total_fee,2); v_net:=round(v_charged-v_total_fee,2);
+  select pm.id into v_mixed_method_id from public.payment_methods pm where pm.code='mixed' limit 1;
+  if a.cost_center_code is not null then select cc.id into v_center_id from public.cost_centers cc where cc.code=a.cost_center_code and cc.is_active=true limit 1; end if;
+  if v_center_id is null and a.service_id is not null then select scc.cost_center_id into v_center_id from public.service_cost_centers scc join public.cost_centers cc on cc.id=scc.cost_center_id where scc.service_id=a.service_id and cc.is_active=true limit 1; end if;
+  INSERT INTO private.finance_appointment_completion_context(transaction_id,appointment_id,actor_id)
+  VALUES (txid_current(),_appointment_id,auth.uid());
+
+  update public.appointments ap set custom_price=v_amount,professional_name_snapshot=v_professional_name,payment_received=true,payment_method_code='mixed',installments=1,discount_type=nullif(trim(_discount_type),''),discount_value=coalesce(_discount_value,0),receivable_due_date=null,manual_commission_amount=_manual_commission_amount,manual_commission_reason=case when _manual_commission_amount is null then null else nullif(trim(_manual_commission_reason),'') end,status=case when (select count(*) from public.appointment_sessions ps where ps.appointment_id=_appointment_id)>1 and exists(select 1 from public.appointment_sessions ps where ps.appointment_id=_appointment_id and ps.status='pending') then 'confirmado' else 'atendido' end,attended_at=case when (select count(*) from public.appointment_sessions ps where ps.appointment_id=_appointment_id)>1 and exists(select 1 from public.appointment_sessions ps where ps.appointment_id=_appointment_id and ps.status='pending') then ap.attended_at else v_now end,status_updated_at=v_now where ap.id=_appointment_id returning * into a;
+  DELETE FROM private.finance_appointment_completion_context ctx
+  WHERE ctx.transaction_id=txid_current() AND ctx.appointment_id=_appointment_id AND ctx.actor_id=auth.uid();
+
+  insert into public.financial_entries(appointment_id,client_id,professional_id,service_id,patient_name_snapshot,professional_name_snapshot,service_name_snapshot,occurred_at,original_amount,discount_type,discount_value,discount_amount,charged_amount,card_fee_amount,net_amount,payment_method_id,installments,cost_center_id,status,received_at,source,discount_applied_by,created_by,notes)
+  values(a.id,a.client_id,a.professional_id,a.service_id,a.patient_name,v_professional_name,v_service_name,v_now,round(v_amount,2),nullif(trim(_discount_type),''),coalesce(_discount_value,0),v_discount,v_charged,v_total_fee,v_net,v_mixed_method_id,1,v_center_id,'received',v_now,'appointment',case when v_discount>0 then auth.uid() else null end,auth.uid(),'Pagamento misto') returning * into v_entry;
+  if _manual_commission_amount is not null then if _manual_commission_amount<0 or _manual_commission_amount>v_net then raise exception 'Comissão manual inválida.'; end if; if nullif(trim(_manual_commission_reason),'') is null then raise exception 'Informe o motivo do ajuste manual da comissão.'; end if; v_commission_value:=round(_manual_commission_amount,2);v_commission_kind:='manual';v_commission_base:='manual';v_manual_override:=true;
+  else select * into v_commission from public.calculate_professional_commission(a.professional_id,v_amount,v_charged,v_net,(v_now at time zone 'America/Fortaleza')::date) limit 1; if found then v_commission_value:=round(coalesce(v_commission.commission_amount,0),2);v_commission_kind:=v_commission.commission_type;v_commission_base:=v_commission.calculation_base;v_commission_percentage:=v_commission.percentage;v_commission_fixed:=v_commission.fixed_amount; else v_commission_value:=0;v_commission_kind:='manual';v_commission_base:='manual'; end if; end if;
+  if v_commission_value>v_net then raise exception 'Comissão calculada maior que o valor líquido.'; end if;
+  insert into public.professional_commissions(financial_entry_id,professional_id,commission_type,calculation_base,base_amount,percentage,fixed_amount,commission_amount,clinic_amount,is_manual_override,override_reason,created_by) values(v_entry.id,a.professional_id,v_commission_kind,v_commission_base,case v_commission_base when 'original' then round(v_amount,2) when 'after_discount' then v_charged when 'net_after_fees' then v_net else v_net end,v_commission_percentage,v_commission_fixed,v_commission_value,round(v_net-v_commission_value,2),v_manual_override,case when v_manual_override then nullif(trim(_manual_commission_reason),'') else null end,auth.uid());
+  for v_payment in select * from jsonb_array_elements(_payments) loop
+    v_payment_index:=v_payment_index+1; v_payment_amount:=round((v_payment->>'amount')::numeric,2); v_installments:=coalesce(nullif(v_payment->>'installments','')::integer,1);
+    select pm.id into v_method_id from public.payment_methods pm where pm.code=(v_payment->>'method_code') and pm.is_active=true limit 1;
+    v_fee:=coalesce(public.calculate_payment_fee(v_method_id,v_payment_amount,v_installments,(v_now at time zone 'America/Fortaleza')::date),0);
+    insert into public.financial_entry_payments(financial_entry_id,payment_method_id,amount,fee_amount,net_amount,installments,created_by) values(v_entry.id,v_method_id,v_payment_amount,v_fee,round(v_payment_amount-v_fee,2),v_installments,auth.uid());
+    insert into public.cash_movements(cash_session_id,movement_type,payment_method_id,financial_entry_id,amount,description,occurred_at,created_by) values(v_session_id,'income',v_method_id,case when v_payment_index=1 then v_entry.id else null end,v_payment_amount,'Atendimento finalizado — pagamento misto · entrada '||v_entry.id::text,v_now,auth.uid());
+  end loop;
+  return a;
+end;
+$function$;
+
+REVOKE ALL ON FUNCTION public.complete_appointment_financially_mixed(uuid,jsonb,numeric,text,numeric,numeric,text) FROM PUBLIC,anon;
+GRANT EXECUTE ON FUNCTION public.complete_appointment_financially_mixed(uuid,jsonb,numeric,text,numeric,numeric,text) TO authenticated,service_role;
+
 NOTIFY pgrst, 'reload schema';
