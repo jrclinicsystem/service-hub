@@ -30,6 +30,9 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { FinanceRecurringCard } from "@/components/finance-recurring-card";
+import { PaymentFeePreview } from "@/components/payment-fee-preview";
+import { paymentBusinessDate, RECURRING_CARD_METHOD } from "@/lib/finance-money";
 import { supabase } from "@/integrations/supabase/client";
 
 const db = supabase as any;
@@ -1241,6 +1244,7 @@ function FullFinanceWorkspace({
               ["commissions", "Comissões"],
               ["reports", "Relatórios"],
               ["settings", "Configurações"],
+              ["recurring", "Recorrências"],
             ] as const
           ).map(([value, label]) => (
             <TabsTrigger key={value} value={value}>
@@ -1819,7 +1823,7 @@ function FullFinanceWorkspace({
                 onChange={(e) => setMethodFilter(e.target.value)}
               >
                 <option value="all">Todas as formas</option>
-                {methods.map((m: any) => (
+                {methods.filter((m: any) => m.code !== RECURRING_CARD_METHOD).map((m: any) => (
                   <option key={m.id} value={m.id}>
                     {m.name}
                   </option>
@@ -1897,7 +1901,7 @@ function FullFinanceWorkspace({
                 value={expense.method}
                 onChange={(e) => setExpense({ ...expense, method: e.target.value })}
               >
-                {methods.map((m: any) => (
+                {methods.filter((m: any) => m.code !== RECURRING_CARD_METHOD).map((m: any) => (
                   <option key={m.id} value={m.code}>
                     {m.name}
                   </option>
@@ -2414,7 +2418,7 @@ function FullFinanceWorkspace({
                 value={payMethod}
                 onChange={(e) => setPayMethod(e.target.value)}
               >
-                {methods.map((m: any) => (
+                {methods.filter((m: any) => m.code !== RECURRING_CARD_METHOD).map((m: any) => (
                   <option key={m.id} value={m.code}>
                     {m.name}
                   </option>
@@ -2620,7 +2624,7 @@ function FullFinanceWorkspace({
                 value={receiveMethod}
                 onChange={(e) => setReceiveMethod(e.target.value)}
               >
-                {methods.map((m: any) => (
+                {methods.filter((m: any) => m.code !== RECURRING_CARD_METHOD).map((m: any) => (
                   <option key={m.id} value={m.code}>
                     {m.name}
                   </option>
@@ -2658,7 +2662,11 @@ function FullFinanceWorkspace({
                         <Badge variant={statusVariant(row.display_status)}>
                           {statusLabel(row.display_status)}
                         </Badge>
-                        {row.status === "pending" ? (
+                        {row.recurring_card_installment_id ? (
+                          <Button size="sm" variant="outline" onClick={() => setActiveTab("recurring")}>
+                            Gerenciar recorrência
+                          </Button>
+                        ) : row.status === "pending" ? (
                           <>
                             <Button
                               size="sm"
@@ -2740,6 +2748,11 @@ function FullFinanceWorkspace({
                           </Button>
                         ) : null}
                       </div>
+                      {row.status === "pending" && !row.recurring_card_installment_id && (
+                        <div className="mt-2">
+                          <PaymentFeePreview method={receiveMethod} gross={Number(row.amount_received) === 0 ? Number(row.original_amount) : null} installments={Number(row.installments ?? 1)} date={paymentBusinessDate()} />
+                        </div>
+                      )}
                     </div>
                     {editingReceivableId === String(row.id) ? (
                       <div className="grid w-full gap-3 border-t border-border pt-3 sm:grid-cols-[1fr_1fr_auto] sm:items-end">
@@ -3236,6 +3249,10 @@ function FullFinanceWorkspace({
           </Panel>
         </TabsContent>
 
+        <TabsContent value="recurring" className="mt-5">
+          <FinanceRecurringCard />
+        </TabsContent>
+
         <TabsContent value="settings" className="mt-5 space-y-5">
           <div className="grid gap-5 xl:grid-cols-2">
             <Panel
@@ -3252,7 +3269,10 @@ function FullFinanceWorkspace({
                 <select
                   className={selectClass}
                   value={fee.method}
-                  onChange={(e) => setFee({ ...fee, method: e.target.value })}
+                  onChange={(e) => {
+                    const method = e.target.value;
+                    setFee(method === RECURRING_CARD_METHOD ? { ...fee, method, min: "1", max: "1" } : { ...fee, method });
+                  }}
                 >
                   {methods
                     .filter((m: any) => m.code !== "pix" && (m.is_card || m.code === "pix_machine"))
@@ -3326,6 +3346,8 @@ function FullFinanceWorkspace({
                             throw new Error(
                               "Parcela máxima deve ser maior ou igual à parcela mínima.",
                             );
+                          if (fee.method === RECURRING_CARD_METHOD && (min !== 1 || max !== 1))
+                            throw new Error("Configure a taxa de cartão recorrente para 1x.");
                           const result = await db.rpc("set_payment_method_fee", {
                             _payment_method_code: fee.method,
                             _fee_percent: percent,
@@ -3937,7 +3959,7 @@ function ReceptionWorkspace({ data, loading, error, refresh }: any) {
             value={method}
             onChange={(e) => setMethod(e.target.value)}
           >
-            {(data.methods ?? []).map((m: any) => (
+            {(data.methods ?? []).filter((m: any) => m.code !== RECURRING_CARD_METHOD).map((m: any) => (
               <option key={m.id} value={m.code}>
                 {m.name}
               </option>
@@ -3961,6 +3983,9 @@ function ReceptionWorkspace({ data, loading, error, refresh }: any) {
                     <strong>
                       {money(Number(row.original_amount) - Number(row.amount_received))}
                     </strong>
+                    {row.recurring_card_installment_id ? (
+                      <Button asChild size="sm" variant="outline"><a href="#recorrencias">Gerenciar recorrência</a></Button>
+                    ) : (
                     <Button
                       size="sm"
                       disabled={busy === row.id}
@@ -3981,12 +4006,17 @@ function ReceptionWorkspace({ data, loading, error, refresh }: any) {
                     >
                       Receber
                     </Button>
+                    )}
                   </div>
+                  {row.recurring_card_installment_id ? null : (
+                    <PaymentFeePreview method={method} gross={Number(row.amount_received) === 0 ? Number(row.original_amount) : null} installments={Number(row.installments ?? 1)} date={paymentBusinessDate()} />
+                  )}
                 </div>
               ))}
           </div>
         </Panel>
       </div>
+      <div className="mt-5"><FinanceRecurringCard /></div>
     </div>
   );
 }
@@ -4234,6 +4264,9 @@ function EntryList({ rows }: { rows: any[] }) {
               <span className="text-muted-foreground">Bruto:</span> {money(row.charged_amount)}
               <br />
               <span className="text-muted-foreground">Líquido:</span> {money(row.net_amount)}
+              {row.payment_method_code === RECURRING_CARD_METHOD ? (
+                <p className="mt-2 text-muted-foreground">Gerencie este lançamento em Recorrências.</p>
+              ) : (
               <div className="mt-2 flex flex-wrap gap-2">
                 <Button size="sm" variant="outline" disabled={busy === `delete-${entryId}`} onClick={() => startEdit(row)}>
                   Editar valor
@@ -4248,6 +4281,7 @@ function EntryList({ rows }: { rows: any[] }) {
                   Excluir
                 </Button>
               </div>
+              )}
             </div>
             <Badge variant={statusVariant(row.status)}>{statusLabel(row.status)}</Badge>
             {editing ? (

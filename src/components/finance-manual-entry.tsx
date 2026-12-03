@@ -8,6 +8,7 @@ import { PaymentFeePreview } from "@/components/payment-fee-preview";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { parsePaymentAmount, RECURRING_CARD_METHOD } from "@/lib/finance-money";
 import { supabase } from "@/integrations/supabase/client";
 
 const db = supabase as any;
@@ -25,11 +26,6 @@ function fortalezaIso(date = new Date()) {
   return `${values["year"]}-${values["month"]}-${values["day"]}`;
 }
 
-function parseMoney(value: string) {
-  const normalized = value.trim().replace(/\./g, "").replace(",", ".");
-  return Number(normalized);
-}
-
 async function loadManualEntryData() {
   const { data, error } = await supabase.auth.getUser();
   if (error || !data.user) throw new Error("Sessão expirada.");
@@ -44,7 +40,7 @@ async function loadManualEntryData() {
   const roles = (access.data ?? []).map((row: any) => String(row.role));
   return {
     allowed: roles.some((role: string) => ["admin", "finance", "reception"].includes(role)),
-    methods: methods.data ?? [],
+    methods: (methods.data ?? []).filter((method: { code: string }) => method.code !== RECURRING_CARD_METHOD),
   };
 }
 
@@ -66,10 +62,10 @@ export function FinanceManualEntry() {
   if (!query.data?.allowed) return null;
 
   const save = async () => {
-    const value = parseMoney(amount);
+    const value = parsePaymentAmount(amount);
     const parcelCount = Number(installments);
     if (!description.trim()) return toast.error("Informe a descrição da entrada.");
-    if (!Number.isFinite(value) || value <= 0) return toast.error("Informe um valor maior que zero.");
+    if (value === null || value <= 0) return toast.error("Informe um valor maior que zero.");
     if (!method) return toast.error("Selecione a forma de pagamento.");
     if (!Number.isInteger(parcelCount) || parcelCount < 1 || parcelCount > 12)
       return toast.error("Parcelas devem ficar entre 1 e 12.");
@@ -145,7 +141,7 @@ export function FinanceManualEntry() {
             <Label>Parcelas</Label>
             <Input type="number" min="1" max="12" value={installments} onChange={(e) => setInstallments(e.target.value)} />
           </div>
-          <div className="md:col-span-2 xl:col-span-6"><PaymentFeePreview method={method} gross={parseMoney(amount)} installments={Number(installments)} date={date} /></div>
+          <div className="md:col-span-2 xl:col-span-6"><PaymentFeePreview method={method} gross={parsePaymentAmount(amount)} installments={Number(installments)} date={date} /></div>
           <div className="md:col-span-2 xl:col-span-5">
             <Label>Observação (opcional)</Label>
             <Input value={notes} onChange={(e) => setNotes(e.target.value)} placeholder="Detalhes adicionais" />
