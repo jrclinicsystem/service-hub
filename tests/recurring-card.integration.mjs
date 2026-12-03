@@ -450,37 +450,125 @@ test("RLS scopes financial details to the professional's own entries; operators 
 });
 
 test("legacy contact link handles UUID, normalization, no match and ambiguity", async () => {
-  for (const [id,name,phone,active] of [[201,"Teste Unico","(85) 99999-0001",true],[202,"Teste Duplicado","85999990002",true],[203,"Teste Duplicado","85999990002",true],[204,"Teste Inativo","85999990003",false]]) {
-    await sql.unsafe("insert into clients(id,name,whatsapp,birth_date,is_active) values($1,$2,$3,'2000-01-01',$4)",[uid(id),name,phone,active]);
+  for (const [id, name, phone, active] of [
+    [201, "Teste Unico", "(85) 99999-0001", true],
+    [202, "Teste Duplicado", "85999990002", true],
+    [203, "Teste Duplicado", "85999990002", true],
+    [204, "Teste Inativo", "85999990003", false],
+  ]) {
+    await sql.unsafe(
+      "insert into clients(id,name,whatsapp,birth_date,is_active) values($1,$2,$3,'2000-01-01',$4)",
+      [uid(id), name, phone, active],
+    );
   }
-  for (const [id,name,phone,client,expected] of [[211,"Outro Nome","+85 (99999) 0001",null,uid(201)],[212," teste unico ","",null,uid(201)],[213,"Sem correspondencia","85999990099",null,null],[214,"Teste Duplicado","85999990002",null,null],[215,"Teste Inativo","85999990003",null,null],[216,"Teste Duplicado","",uid(201),uid(201)],[217,"Teste Duplicado","",null,null],[218,"Sem correspondencia","85999990002",null,null],[219,"Teste Unico","85999990099",null,uid(201)]]) {
-    const [row]=await sql.unsafe("insert into appointments(id,patient_name,patient_phone,client_id) values($1,$2,$3,$4) returning client_id",[uid(id),name,phone,client]);
-    assert.equal(row.client_id,expected,"contact case "+id);
+  for (const [id, name, phone, client, expected] of [
+    [211, "Outro Nome", "+85 (99999) 0001", null, uid(201)],
+    [212, " teste unico ", "", null, uid(201)],
+    [213, "Sem correspondencia", "85999990099", null, null],
+    [214, "Teste Duplicado", "85999990002", null, null],
+    [215, "Teste Inativo", "85999990003", null, null],
+    [216, "Teste Duplicado", "", uid(201), uid(201)],
+    [217, "Teste Duplicado", "", null, null],
+    [218, "Sem correspondencia", "85999990002", null, null],
+    [219, "Teste Unico", "85999990099", null, uid(201)],
+  ]) {
+    const [row] = await sql.unsafe(
+      "insert into appointments(id,patient_name,patient_phone,client_id) values($1,$2,$3,$4) returning client_id",
+      [uid(id), name, phone, client],
+    );
+    assert.equal(row.client_id, expected, "contact case " + id);
   }
 });
 
 test("finance and reception complete receipts through RPCs, but cannot edit agenda directly", async () => {
-  const parts=JSON.stringify([{method_code:"credit",amount:60},{method_code:"pix",amount:40}]);
-  for (const [who,offset] of [[12,230],[13,240]]) {
-    for (const id of [offset,offset+1,offset+2,offset+3]) {
-      await sql.unsafe("insert into appointments(id,client_id,professional_id,service_id,patient_name,status,user_id) values($1,$2,$3,$4,'Paciente ficticia','confirmado',$5)",[uid(id),uid(10),uid(51),uid(52),uid(99)]);
+  const parts = [
+    { method_code: "credit", amount: 60 },
+    { method_code: "pix", amount: 40 },
+  ];
+  for (const [who, offset] of [
+    [12, 230],
+    [13, 240],
+  ]) {
+    for (const id of [offset, offset + 1, offset + 2, offset + 3]) {
+      await sql.unsafe(
+        "insert into appointments(id,client_id,professional_id,service_id,patient_name,status,user_id) values($1,$2,$3,$4,'Paciente ficticia','confirmado',$5)",
+        [uid(id), uid(10), uid(51), uid(52), uid(99)],
+      );
     }
-    for (const assignment of ["status='atendido'","custom_price=1","scheduled_date=current_date+1"]) {
-      await assert.rejects(run(who,t=>t.unsafe("update appointments set "+assignment+" where id=$1",[uid(offset+2)])),/não pode alterar/);
+    for (const assignment of [
+      "status='atendido'",
+      "custom_price=1",
+      "scheduled_date=current_date+1",
+    ]) {
+      await assert.rejects(
+        run(who, (t) =>
+          t.unsafe("update appointments set " + assignment + " where id=$1", [uid(offset + 2)]),
+        ),
+        /não pode alterar/,
+      );
     }
-    await assert.rejects(run(who,t=>t.unsafe("insert into private.finance_appointment_completion_context values(txid_current(),$1,$2)",[uid(offset+2),uid(who)])),{code:"42501"});
-    await run(who,t=>t.unsafe("select complete_appointment_financially($1,100,true,'credit',1)",[uid(offset)]));
-    await run(who,t=>t.unsafe("select complete_appointment_financially_mixed($1,$2::jsonb,100)",[uid(offset+1),parts]));
-    await run(who,t=>t.unsafe("select complete_appointment_financially($1,100,false,null,1,null,0,'2028-01-31')",[uid(offset+3)]));
-    const entries=await sql.unsafe("select status,charged_amount from financial_entries where appointment_id in ($1,$2,$3) order by appointment_id",[uid(offset),uid(offset+1),uid(offset+3)]);
-    assert.deepEqual(entries.map(e=>[e.status,e.charged_amount]),[["received","100.00"],["received","100.00"],["pending","100.00"]]);
-    const [unmodified]=await sql.unsafe("select status,custom_price from appointments where id=$1",[uid(offset+2)]);
-    assert.deepEqual(unmodified,{status:"confirmado",custom_price:null});
-    const [ctx]=await sql.unsafe("select count(*)::int as count from private.finance_appointment_completion_context");
-    assert.equal(ctx.count,0);
-    for (const outsider of [14,99]) {
-      await assert.rejects(run(outsider,t=>t.unsafe("select complete_appointment_financially($1,100,true,'credit',1)",[uid(offset+2)])),/Acesso insuficiente/);
-      await assert.rejects(run(outsider,t=>t.unsafe("select complete_appointment_financially_mixed($1,$2::jsonb,100)",[uid(offset+2),parts])),/Acesso insuficiente/);
+    await assert.rejects(
+      run(who, (t) =>
+        t.unsafe(
+          "insert into private.finance_appointment_completion_context values(txid_current(),$1,$2)",
+          [uid(offset + 2), uid(who)],
+        ),
+      ),
+      { code: "42501" },
+    );
+    await run(who, (t) =>
+      t.unsafe("select complete_appointment_financially($1,100,true,'credit',1)", [uid(offset)]),
+    );
+    await run(who, (t) =>
+      t.unsafe("select complete_appointment_financially_mixed($1,$2::jsonb,100)", [
+        uid(offset + 1),
+        t.json(parts),
+      ]),
+    );
+    await run(who, (t) =>
+      t.unsafe("select complete_appointment_financially($1,100,false,null,1,null,0,'2028-01-31')", [
+        uid(offset + 3),
+      ]),
+    );
+    const entries = await sql.unsafe(
+      "select status,charged_amount from financial_entries where appointment_id in ($1,$2,$3) order by appointment_id",
+      [uid(offset), uid(offset + 1), uid(offset + 3)],
+    );
+    assert.deepEqual(
+      entries.map((e) => [e.status, e.charged_amount]),
+      [
+        ["received", "100.00"],
+        ["received", "100.00"],
+        ["pending", "100.00"],
+      ],
+    );
+    const [unmodified] = await sql.unsafe(
+      "select status,custom_price from appointments where id=$1",
+      [uid(offset + 2)],
+    );
+    assert.deepEqual(unmodified, { status: "confirmado", custom_price: null });
+    const [ctx] = await sql.unsafe(
+      "select count(*)::int as count from private.finance_appointment_completion_context",
+    );
+    assert.equal(ctx.count, 0);
+    for (const outsider of [14, 99]) {
+      await assert.rejects(
+        run(outsider, (t) =>
+          t.unsafe("select complete_appointment_financially($1,100,true,'credit',1)", [
+            uid(offset + 2),
+          ]),
+        ),
+        /Acesso insuficiente/,
+      );
+      await assert.rejects(
+        run(outsider, (t) =>
+          t.unsafe("select complete_appointment_financially_mixed($1,$2::jsonb,100)", [
+            uid(offset + 2),
+            t.json(parts),
+          ]),
+        ),
+        /Acesso insuficiente/,
+      );
     }
   }
 });
