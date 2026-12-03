@@ -1,29 +1,24 @@
-# Cartão recorrente — implementação parcial
+# Cartão recorrente
 
-Não publicado. Nenhuma transação de paciente foi realizada. Nenhuma migração foi aplicada.
+O Financeiro permite cadastrar contratos e controlar as parcelas a partir da aba Recorrências. A recepção tem acesso ao painel na sua área financeira. As parcelas são contas a receber até a confirmação explícita do pagamento. O sistema registra essa confirmação e o estorno, sem iniciar cobranças na operadora ou armazenar dados de cartão.
 
-## Arquitetura inspecionada
+- Cada contrato guarda a versão da taxa vigente para 1x no momento do cadastro. A taxa e o valor líquido de uma parcela também ficam registrados no recebimento e no detalhe do pagamento.
+- A criação usa uma chave idempotente. As ações nas parcelas verificam a revisão e serializam mudanças concorrentes. Um recebimento usa o caixa aberto da data efetiva. O bruto aparece na conciliação, o líquido no resultado financeiro e a comissão segue a regra vigente na data efetiva.
+- O admin, o financeiro e a recepção gerenciam contratos e parcelas. A configuração de taxas continua reservada ao admin e ao financeiro. O acesso de profissionais aos detalhes de pagamentos fica limitado às próprias entradas.
 
-- O cliente da aplicação aponta para o banco externo do JR Clinic; as ferramentas de migração apontam para outro banco. A estrutura do banco externo foi consultada em modo somente leitura.
-- Taxas já existem em `payment_method_fees`, calculadas por `calculate_payment_fee`. Valores brutos, taxas e líquidos já existem em `financial_entries` e nos detalhes de pagamentos mistos.
-- O recebimento e estorno genéricos identificam lançamentos por agendamento/sala ou correspondência aproximada. Isso não identifica com segurança parcelas recorrentes; o SQL proposto usa vínculos explícitos.
-- Caixa fechado, comissões pagas e comissões em fechamento devem continuar bloqueando alterações. O SQL proposto mantém essas restrições, sem integração com operadora e sem armazenamento de cartão.
+## Testes locais
 
-## Código adicionado
+A fixture contém definições públicas necessárias à suíte e registros fictícios. Use duas bases vazias e descartáveis em PostgreSQL local, com nomes iniciados por `jr_recurring_`. A suíte de navegador roda no Chromium e intercepta as chamadas externas. Os fluxos de recorrência usam as RPCs da base local pela interceptação. A sessão do Supabase Auth é simulada.
 
-- `src/lib/recurring-card.ts`: valores em centavos, cálculo de taxas, divisão do total, datas com dia âncora e estados derivados.
-- `src/lib/recurring-card.test.ts`: testes unitários dos valores e datas solicitados.
-- `src/components/payment-fee-preview.tsx`: prévia consultando o calculador existente; ainda não conectada aos formulários.
-- `docs/production-migrations/20261203220000_recurring_card_finance.sql`: proposta aditiva com modalidade, snapshots, contratos, parcelas, permissões financeiras e ações transacionais. **Ainda não validada em PostgreSQL; não aplicar antes dessa validação.**
-- Dependência de desenvolvimento `@electric-sql/pglite` preparada para testes isolados; testes PostgreSQL ainda não escritos.
+```bash
+bun install --frozen-lockfile
+bunx playwright install chromium
+bunx vitest run src
+bun test tests
+bun run build
+bunx tsc --noEmit
+JR_TEST_DATABASE_URL=postgres://USER:PASSWORD@127.0.0.1/jr_recurring_sql node --test tests/recurring-card.integration.mjs
+JR_TEST_DATABASE_URL=postgres://USER:PASSWORD@127.0.0.1/jr_recurring_browser node --test tests/recurring-card.browser.mjs
+```
 
-## Pendências antes de disponibilizar
-
-1. Revisar e testar o SQL em PostgreSQL isolado, incluindo concorrência/idempotência, recusa sem receita, snapshots sem retroatividade, comissões e caixa fechado.
-2. Confirmar as definições completas dos calculadores e políticas do banco real; a estrutura exposta não inclui os corpos dessas funções.
-3. Conectar prévias aos fluxos de atendimento, misto, entrada manual e contas a receber; incluir modalidade no seletor de taxas e validação de 0 a 100.
-4. Implementar a seção de recorrências: cadastro, busca, filtros, totais, próximas cobranças, confirmação, recusa, reagendamento, edição futura, cancelamento e estorno.
-5. Validar telas desktop/mobile e o fluxo autenticado com dados exclusivos de teste, sem transações reais.
-6. Aplicar a migração somente através da ferramenta conectada ao banco correto, validar compilação completa e publicar apenas após validação.
-
-O trabalho foi interrompido por falta de créditos antes dessas etapas; a funcionalidade ainda não está disponível à clínica.
+A migração permanece em `docs/production-migrations/20261203220000_recurring_card_finance.sql`. Antes de aplicá-la, compare o esquema e o histórico com o projeto usado pela aplicação e valide a publicação em uma instância de homologação Supabase com contas de teste. A suíte local cobre PostgreSQL e RLS, com uma fixture reduzida dos serviços externos.

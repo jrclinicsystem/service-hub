@@ -4,7 +4,7 @@ import { Plus, Split, Trash2 } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { toast } from "sonner";
 
-import { PaymentFeePreview, paymentBusinessDate } from "@/components/payment-fee-preview";
+import { PaymentFeePreview } from "@/components/payment-fee-preview";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -15,6 +15,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
+import { moneyCents, chargedPaymentAmount, normalizeBrazilianAmount, paymentBusinessDate, parsePaymentAmount, RECURRING_CARD_METHOD } from "@/lib/finance-money";
 import { supabase } from "@/integrations/supabase/client";
 
 const db = supabase as any;
@@ -77,7 +78,7 @@ async function loadMixedPaymentData() {
   return {
     allowed: roles.some((role: string) => ["admin", "finance", "reception"].includes(role)),
     appointments: (appointments.data ?? []).filter((row: any) => !alreadyRegistered.has(row.id)),
-    methods: methods.data ?? [],
+    methods: (methods.data ?? []).filter((method: { code: string }) => method.code !== RECURRING_CARD_METHOD),
   };
 }
 
@@ -129,13 +130,14 @@ export function FinanceMixedPayment() {
 
   if (!query.data?.allowed) return null;
 
-  const parsedAmount = parseMoney(amount) ?? 0;
-  const parsedDiscount = discountType === "none" ? 0 : parseMoney(discountValue) ?? 0;
-  const discountAmount =
-    discountType === "percent" ? Math.round((parsedAmount * parsedDiscount) / 100 * 100) / 100 : parsedDiscount;
-  const finalAmount = Math.max(0, Math.round((parsedAmount - discountAmount) * 100) / 100);
-  const splitTotal = Math.round(splits.reduce((sum, row) => sum + (parseMoney(row.amount) ?? 0), 0) * 100) / 100;
-  const difference = Math.round((finalAmount - splitTotal) * 100) / 100;
+  const parsedAmount = parsePaymentAmount(amount);
+  const parsedDiscount = discountType === "percent"
+    ? Number(normalizeBrazilianAmount(discountValue))
+    : parsePaymentAmount(discountValue) ?? 0;
+  const finalAmount = chargedPaymentAmount(parsedAmount, discountType, discountValue);
+  const splitCents = splits.reduce((sum, row) => sum + moneyCents(parsePaymentAmount(row.amount) ?? 0), 0);
+  const splitTotal = splitCents / 100;
+  const difference = (moneyCents(finalAmount ?? 0) - splitCents) / 100;
 
   const updateSplit = (index: number, patch: Partial<SplitRow>) => {
     setSplits((current) => current.map((row, i) => (i === index ? { ...row, ...patch } : row)));
@@ -143,15 +145,14 @@ export function FinanceMixedPayment() {
 
   const finalize = async () => {
     if (!selected) return toast.error("Selecione um atendimento confirmado.");
-    if (!Number.isFinite(parsedAmount) || parsedAmount < 0) return toast.error("Informe um valor original válido.");
-    if (discountType === "percent" && (parsedDiscount < 0 || parsedDiscount > 100)) return toast.error("Percentual de desconto inválido.");
-    if (discountType === "amount" && (parsedDiscount < 0 || parsedDiscount > parsedAmount)) return toast.error("Valor de desconto inválido.");
+    if (parsedAmount === null) return toast.error("Informe um valor original válido.");
+    if (finalAmount === null) return toast.error("Informe um desconto válido.");
     if (splits.length < 2) return toast.error("Pagamento misto precisa de pelo menos duas formas.");
     if (Math.abs(difference) > 0.009) return toast.error(`A soma dos pagamentos precisa fechar ${money(finalAmount)}. Diferença: ${money(difference)}.`);
 
     const payments = [];
     for (const row of splits) {
-      const value = parseMoney(row.amount);
+      const value = parsePaymentAmount(row.amount);
       const parcelCount = Number(row.installments);
       if (!row.method || value === null || value <= 0) return toast.error("Preencha forma e valor de todos os pagamentos.");
       if (!Number.isInteger(parcelCount) || parcelCount < 1 || parcelCount > 12) return toast.error("Parcelas devem ficar entre 1 e 12.");
@@ -274,7 +275,7 @@ export function FinanceMixedPayment() {
                     <Input placeholder="Valor" value={row.amount} onChange={(e) => updateSplit(index, { amount: e.target.value })} />
                     <Input type="number" min="1" max="12" value={row.installments} onChange={(e) => updateSplit(index, { installments: e.target.value })} />
                     <Button type="button" size="icon" variant="outline" disabled={splits.length <= 2} onClick={() => setSplits((rows) => rows.filter((_, i) => i !== index))}><Trash2 className="size-4" /></Button>
-                    <div className="sm:col-span-4"><PaymentFeePreview method={row.method} gross={parseMoney(row.amount) ?? 0} installments={Number(row.installments)} date={paymentBusinessDate()} /></div>
+                    <div className="sm:col-span-4"><PaymentFeePreview method={row.method} gross={parsePaymentAmount(row.amount)} installments={Number(row.installments)} date={paymentBusinessDate()} /></div>
                   </div>
                 ))}
               </div>

@@ -5,7 +5,7 @@ import { useEffect, useMemo, useState } from "react";
 import { toast } from "sonner";
 
 import { Badge } from "@/components/ui/badge";
-import { PaymentFeePreview, paymentBusinessDate } from "@/components/payment-fee-preview";
+import { PaymentFeePreview } from "@/components/payment-fee-preview";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -16,6 +16,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
+import { chargedPaymentAmount, normalizeBrazilianAmount, paymentBusinessDate, parsePaymentAmount, RECURRING_CARD_METHOD } from "@/lib/finance-money";
 import { supabase } from "@/integrations/supabase/client";
 
 const db = supabase as any;
@@ -116,7 +117,7 @@ async function loadConfirmedAppointments() {
       if (isPackageAppointment(row)) return sessions.length > 0 && sessions.every((session: any) => session.status === "completed");
       return row.status === "confirmado";
     }),
-    methods: methods.data ?? [],
+    methods: (methods.data ?? []).filter((method: { code: string }) => method.code !== RECURRING_CARD_METHOD),
     openCash: cash.data?.[0] ?? null,
   };
 }
@@ -171,8 +172,8 @@ export function FinanceAttendanceCompletion() {
       toast.error("Selecione um atendimento confirmado.");
       return;
     }
-    const parsedAmount = parseMoney(amount);
-    const parsedDiscount = discountType === "none" ? 0 : parseMoney(discountValue);
+    const parsedAmount = parsePaymentAmount(amount);
+    const parsedDiscount = discountType === "percent" ? Number(normalizeBrazilianAmount(discountValue)) : parsePaymentAmount(discountValue);
     const parsedCommission = parseMoney(manualCommission);
     const parsedInstallments = Number(installments);
     const isZeroAmount = parsedAmount === 0;
@@ -180,7 +181,7 @@ export function FinanceAttendanceCompletion() {
       toast.error("Informe um valor válido para o procedimento.");
       return;
     }
-    if (discountType !== "none" && (parsedDiscount === null || parsedDiscount < 0)) {
+    if (discountType !== "none" && chargedPaymentAmount(parsedAmount, discountType, discountValue) === null) {
       toast.error("Informe um desconto válido.");
       return;
     }
@@ -419,7 +420,7 @@ export function FinanceAttendanceCompletion() {
           </div>
         </div>
 
-        {received === "yes" && selected ? <div className="mt-4 rounded-xl border border-border p-3"><PaymentFeePreview method={method} gross={Math.max(0, Math.round(((parseMoney(amount) ?? 0) - (discountType === "percent" ? Math.round((parseMoney(amount) ?? 0) * (parseMoney(discountValue) ?? 0)) / 100 : discountType === "amount" ? (parseMoney(discountValue) ?? 0) : 0)) * 100) / 100)} installments={Number(installments)} date={paymentBusinessDate()} /></div> : null}
+        {received === "yes" && selected ? <div className="mt-4 rounded-xl border border-border p-3"><PaymentFeePreview method={method} gross={chargedPaymentAmount(parsePaymentAmount(amount), discountType, discountValue)} installments={Number(installments)} date={paymentBusinessDate()} /></div> : null}
         <div className="mt-5 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-border/80 bg-background/45 p-4">
           <div className="flex items-center gap-3 text-sm text-muted-foreground">
             {received === "yes" ? (
