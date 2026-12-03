@@ -6,3 +6,10 @@
 - [ ] Remover o aviso local duplicado, preservando apenas a atualização em tempo real da agenda.
 - [ ] Executar testes, typecheck, lint/build e validar o preview sem publicar.
 - [ ] Documentar credenciais, instalação da migração e checklist físico Android/iOS não executado.
+
+## Taxas e cartão recorrente
+- [ ] Inspecionar integrações financeiras e confirmar o banco correto antes de alterações.
+- [ ] Implementar taxas por modalidade, prévias e snapshots históricos sem retroatividade.
+- [ ] Implementar recorrências e parcelas com ações manuais auditáveis e recebimento idempotente.
+- [ ] Versionar migração aditiva para o banco correto; não alterar o banco divergente.
+- [ ] Executar testes financeiros, verificar compilação e documentar limites sem publicar.

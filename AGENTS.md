@@ -10,3 +10,5 @@
 <!-- LOVABLE:END -->
 
 - Resolve portal access from the verified Auth user and current RLS-scoped admin/professional authorization, never from signup metadata or cached staff roles; allowlisting before signup must not require role promotion at login.
+- Recurring card finance must use explicit installment-to-receivable/entry links, immutable fee snapshots, and isolated PostgreSQL tests; legacy appointment matching cannot identify recurring installments safely.
+- Production finance migrations are staged under docs/production-migrations until the migration tool targets the application's verified backend; never apply them to the environment-driven divergent database.
