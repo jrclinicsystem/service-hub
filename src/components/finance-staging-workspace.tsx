@@ -3240,7 +3240,7 @@ function FullFinanceWorkspace({
           <div className="grid gap-5 xl:grid-cols-2">
             <Panel
               title="Taxas das formas de pagamento"
-              subtitle="A porcentagem cadastrada é a taxa total aplicada à transação nessa quantidade/faixa de parcelas; não é uma cobrança mensal repetida a cada parcela."
+              subtitle="A taxa é descontada do valor recebido. No cartão recorrente, configure a faixa 1 a 1: cada cobrança mensal é uma transação independente. As demais formas seguem a faixa de parcelas cadastrada."
             >
               {editingFeeId ? (
                 <div className="mb-4 rounded-2xl border border-primary/15 bg-primary-soft/50 px-4 py-3 text-xs text-primary">
@@ -3311,7 +3311,7 @@ function FullFinanceWorkspace({
                           const fixed = parseMoney(fee.fixed);
                           if (
                             !Number.isFinite(percent) ||
-                            percent < 0 ||
+                            percent < 0 || percent > 100 ||
                             !Number.isFinite(fixed) ||
                             fixed < 0
                           )

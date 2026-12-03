@@ -4,6 +4,7 @@ import { Plus, Split, Trash2 } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { toast } from "sonner";
 
+import { PaymentFeePreview, paymentBusinessDate } from "@/components/payment-fee-preview";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -273,6 +274,7 @@ export function FinanceMixedPayment() {
                     <Input placeholder="Valor" value={row.amount} onChange={(e) => updateSplit(index, { amount: e.target.value })} />
                     <Input type="number" min="1" max="12" value={row.installments} onChange={(e) => updateSplit(index, { installments: e.target.value })} />
                     <Button type="button" size="icon" variant="outline" disabled={splits.length <= 2} onClick={() => setSplits((rows) => rows.filter((_, i) => i !== index))}><Trash2 className="size-4" /></Button>
+                    <div className="sm:col-span-4"><PaymentFeePreview method={row.method} gross={parseMoney(row.amount) ?? 0} installments={Number(row.installments)} date={paymentBusinessDate()} /></div>
                   </div>
                 ))}
               </div>

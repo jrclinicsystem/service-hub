@@ -5,6 +5,7 @@ import { useEffect, useMemo, useState } from "react";
 import { toast } from "sonner";
 
 import { Badge } from "@/components/ui/badge";
+import { PaymentFeePreview, paymentBusinessDate } from "@/components/payment-fee-preview";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -418,6 +419,7 @@ export function FinanceAttendanceCompletion() {
           </div>
         </div>
 
+        {received === "yes" && selected ? <div className="mt-4 rounded-xl border border-border p-3"><PaymentFeePreview method={method} gross={Math.max(0, Math.round(((parseMoney(amount) ?? 0) - (discountType === "percent" ? Math.round((parseMoney(amount) ?? 0) * (parseMoney(discountValue) ?? 0)) / 100 : discountType === "amount" ? (parseMoney(discountValue) ?? 0) : 0)) * 100) / 100)} installments={Number(installments)} date={paymentBusinessDate()} /></div> : null}
         <div className="mt-5 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-border/80 bg-background/45 p-4">
           <div className="flex items-center gap-3 text-sm text-muted-foreground">
             {received === "yes" ? (

@@ -4,6 +4,7 @@ import { PlusCircle } from "lucide-react";
 import { useEffect, useState } from "react";
 import { toast } from "sonner";
 
+import { PaymentFeePreview } from "@/components/payment-fee-preview";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -144,6 +145,7 @@ export function FinanceManualEntry() {
             <Label>Parcelas</Label>
             <Input type="number" min="1" max="12" value={installments} onChange={(e) => setInstallments(e.target.value)} />
           </div>
+          <div className="md:col-span-2 xl:col-span-6"><PaymentFeePreview method={method} gross={parseMoney(amount)} installments={Number(installments)} date={date} /></div>
           <div className="md:col-span-2 xl:col-span-5">
             <Label>Observação (opcional)</Label>
             <Input value={notes} onChange={(e) => setNotes(e.target.value)} placeholder="Detalhes adicionais" />
